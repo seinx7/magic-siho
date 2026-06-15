@@ -1,0 +1,407 @@
+const socket = io();
+let me = null, gameState = null, myId = '';
+
+window.onload = () => {
+    generateFloatingCandles();
+    generateMagicParticles();
+};
+
+function generateFloatingCandles() {
+    const container = document.getElementById('candles');
+    if(!container) return;
+    const positions = [
+        {l:'8%', t:'20%'}, {l:'88%', t:'12%'}, {l:'4%', t:'60%'},
+        {l:'93%', t:'50%'}, {l:'15%', t:'80%'}, {l:'78%', t:'75%'},
+        {l:'50%', t:'10%'}, {l:'35%', t:'90%'}
+    ];
+    positions.forEach((pos, i) => {
+        const candle = document.createElement('div');
+        candle.className = 'candle';
+        candle.style.left = pos.l; candle.style.top = pos.t;
+        candle.style.animationDelay = (i * 0.7) + 's';
+        const flame = document.createElement('div');
+        flame.className = 'candle-flame';
+        candle.appendChild(flame);
+        container.appendChild(candle);
+    });
+}
+
+function generateMagicParticles() {
+    const container = document.getElementById('particles');
+    if(!container) return;
+    for(let i=0; i<20; i++) {
+        const p = document.createElement('div');
+        p.style.cssText = `
+            position: absolute; width: 2px; height: 2px;
+            background: ${Math.random() > 0.5 ? 'var(--gold)' : 'rgba(255,255,255,0.6)'};
+            border-radius: 50%; left: ${Math.random()*100}%; top: ${Math.random()*100}%;
+            opacity: ${0.2 + Math.random()*0.3};
+            animation: floatCandle ${4 + Math.random()*4}s ease-in-out infinite alternate;
+            animation-delay: ${Math.random()*3}s;
+        `;
+        container.appendChild(p);
+    }
+}
+
+socket.on('init', (data) => { 
+    myId = data.myId; gameState = data.gameState; updateUI(); 
+    setTimeout(() => {
+        document.querySelector('.loading-overlay').classList.add('hidden');
+    }, 800);
+});
+
+socket.on('updateGameState', (data) => { 
+    gameState = data; updateUI(); 
+    if(gameState.config) syncBalanceInputs();
+    syncScoreInputs();
+});
+
+socket.on('updatePlayers', (ps) => { 
+    gameState.players = ps; me = ps[myId]; 
+    updateUI(); updateAdminList(); 
+});
+
+socket.on('azkabanExile', () => {
+    showMinistryNotice('아즈카반으로 유배되셨습니다. 당신의 지팡이는 이제 효력을 잃었습니다.', true);
+});
+
+socket.on('notification', (m) => showMinistryNotice(m));
+socket.on('error', (m) => showMinistryNotice(m, true));
+
+socket.on('newHint', (d) => { if(me && me.house === d.house) showProphecy(d.text); });
+
+socket.on('openGartic', (link) => {
+    showMinistryNotice("리쵸 교수님의 수업으로 이동합니다. 갈틱폰 마법진이 활성화되었습니다.");
+    setTimeout(() => window.open(link, '_blank'), 1500);
+});
+
+function joinGame() {
+    const n = document.getElementById('nickname-input').value.trim();
+    if(!n) return showMinistryNotice('성함을 기입해주셔야 입학이 가능합니다.');
+    socket.emit('join', n);
+    document.getElementById('login-screen').classList.add('hidden');
+    document.getElementById('game-screen').classList.remove('hidden');
+}
+
+// Enter key support for nickname input
+document.addEventListener('DOMContentLoaded', () => {
+    const input = document.getElementById('nickname-input');
+    if(input) {
+        input.addEventListener('keypress', (e) => {
+            if(e.key === 'Enter') joinGame();
+        });
+    }
+});
+
+function updateUI() {
+    if(!gameState) return;
+    document.getElementById('stat-day').innerText = `제 ${gameState.day}일`;
+    
+    let topScore = -1, leaderId = null;
+    for(let h in gameState.houses) {
+        if(gameState.houses[h].score > topScore) { topScore = gameState.houses[h].score; leaderId = h; }
+    }
+
+    for(let h in gameState.houses) {
+        const d = gameState.houses[h], totem = document.getElementById(`house-${h}`);
+        if(totem) {
+            totem.querySelector('.points-val').innerText = d.score.toLocaleString();
+            totem.classList.toggle('winner', h === leaderId && d.score > 0);
+        }
+    }
+
+    // 죽먹자 전용 점수판 업데이트
+    const deTeamInfo = document.getElementById('de-team-info');
+    const deScoreEl = document.getElementById('de-team-score');
+    const deMultiplierEl = document.getElementById('de-multiplier');
+
+    if(me && me.role === 'de') {
+        deTeamInfo.classList.remove('hidden');
+        deScoreEl.innerText = gameState.deTeamScore.toLocaleString();
+        if(deMultiplierEl) deMultiplierEl.innerText = `x${gameState.deMultiplier.toFixed(1)}`;
+    } else {
+        deTeamInfo.classList.add('hidden');
+    }
+
+    // 고발 잔여 횟수 업데이트
+    const reportRemaining = document.getElementById('report-remaining');
+    if(reportRemaining && me && me.house) {
+        const used = gameState.houses[me.house].reportCount || 0;
+        const max = gameState.maxReportsPerHouse || 2;
+        const remaining = Math.max(0, max - used);
+        reportRemaining.innerText = `고발 잔여 횟수: ${remaining}/${max}`;
+        reportRemaining.style.color = remaining === 0 ? '#C62828' : '';
+    }
+
+    if(me) {
+        document.getElementById('stat-name').innerText = me.nickname + (me.isEliminated ? ' (아즈카반)' : '');
+        document.getElementById('stat-house').innerText = getKRHouse(me.house);
+        const roleEl = document.getElementById('stat-role');
+        if(me.role === 'de') {
+            roleEl.innerText = '죽음을 먹는 자';
+            roleEl.style.color = '#CE93D8';
+            roleEl.style.background = 'rgba(156,39,176,0.15)';
+            document.getElementById('de-panel').classList.toggle('hidden', me.isEliminated);
+        } else {
+            roleEl.innerText = '학 생';
+            roleEl.style.color = 'var(--gold)';
+            roleEl.style.background = 'rgba(212,175,55,0.1)';
+            document.getElementById('de-panel').classList.add('hidden');
+        }
+    }
+
+    // 게임 종료 체크
+    if(gameState.status === 'ended') {
+        showResults();
+    }
+}
+
+function getKRHouse(h) { 
+    return { Gryffindor: '그리핀도르', Slytherin: '슬리데린', Ravenclaw: '레번클로', Hufflepuff: '후플푸프' }[h] || '배정 대기 중'; 
+}
+
+function showMinistryNotice(msg, isError = false) {
+    const modal = document.getElementById('ministry-modal');
+    const msgEl = document.getElementById('notice-msg');
+    msgEl.innerText = msg;
+    msgEl.style.color = isError ? '#C62828' : '#2C241D';
+    modal.classList.remove('hidden');
+}
+
+function closeNotice() { document.getElementById('ministry-modal').classList.add('hidden'); }
+
+function showProphecy(text) {
+    const modal = document.getElementById('prophecy-modal');
+    const textEl = document.getElementById('prophecy-text');
+    modal.classList.remove('hidden');
+    textEl.innerHTML = '';
+    let i = 0;
+    const typing = setInterval(() => { if(i < text.length) textEl.innerHTML += text[i++]; else clearInterval(typing); }, 50);
+}
+
+function closeProphecy() { document.getElementById('prophecy-modal').classList.add('hidden'); }
+
+function openGame(t) {
+    if(gameState.status !== 'running') return showMinistryNotice('학기가 시작되지 않았습니다.');
+    if(!me) return showMinistryNotice('입학 절차를 먼저 완료해주세요.');
+    if(me.isEliminated) return showMinistryNotice('아즈카반으로 유배되셨습니다. 더 이상 마법을 행할 수 없습니다.', true);
+    if(me.attempts[t] >= 2) return showMinistryNotice('오늘의 마력을 모두 사용했습니다.');
+    if(t === 'creature') return socket.emit('startMiniGame', t);
+    document.getElementById('game-overlay').classList.remove('hidden');
+    document.getElementById('modal-content').innerHTML = '<h3>마법 주문 영창 중...</h3>';
+    socket.emit('startMiniGame', t);
+}
+
+socket.on('gameChallenge', (d) => {
+    const c = document.getElementById('modal-content');
+    if(d.type === 'focus') {
+        c.innerHTML = `
+            <h3>정신을 집중하십시오</h3>
+            <p style="color: var(--text-dim); font-size: 0.85rem; margin-bottom: 1rem;">아래 8자리 숫자를 기억하세요</p>
+            <div class="focus-number-display">${d.target}</div>
+        `;
+        setTimeout(() => {
+            c.innerHTML = `
+                <h3>기억한 숫자를 입력하십시오</h3>
+                <input type="text" id="ans-focus" class="game-input" maxlength="8" autofocus placeholder="8자리 숫자">
+                <br><button class="submit-btn" onclick="submitGame('focus')">주문 제출</button>
+            `;
+            const input = document.getElementById('ans-focus');
+            if(input) {
+                input.focus();
+                input.addEventListener('keypress', (e) => { if(e.key === 'Enter') submitGame('focus'); });
+            }
+        }, 5000);
+    } else if(d.type === 'timing') {
+        c.innerHTML = '<h3>지팡이를 겨누고 신호를 기다리십시오...</h3><p style="color: var(--text-dim); margin-top: 1rem;">준비하세요...</p>';
+    } else if(d.type === 'reaction') {
+        let count = 0;
+        c.innerHTML = `
+            <h3>5초간 마력 방출!</h3>
+            <p style="color: var(--text-dim); font-size: 0.85rem;">구체를 최대한 빠르게 클릭하세요</p>
+            <h1 id="count-disp" class="cinzel" style="font-size: 3rem; color: var(--gold); margin: 0.5rem 0;">${count}</h1>
+            <button id="orb-btn" class="mana-orb">MANA</button>
+            <div id="reaction-timer" style="margin-top: 0.5rem; font-size: 0.8rem; color: var(--text-dim);">5.0초</div>
+        `;
+        const btn = document.getElementById('orb-btn');
+        btn.onclick = () => { count++; document.getElementById('count-disp').innerText = count; };
+        
+        let timeLeft = 5.0;
+        const timerInterval = setInterval(() => {
+            timeLeft -= 0.1;
+            const timerEl = document.getElementById('reaction-timer');
+            if(timerEl) timerEl.innerText = `${Math.max(0, timeLeft).toFixed(1)}초`;
+            if(timeLeft <= 0) clearInterval(timerInterval);
+        }, 100);
+
+        setTimeout(() => { 
+            clearInterval(timerInterval);
+            socket.emit('verifyMiniGame', { type: 'reaction', count }); 
+            document.getElementById('game-overlay').classList.add('hidden'); 
+        }, 5000);
+    }
+});
+
+socket.on('gameSignal', (d) => {
+    if(d.action === 'NOW') {
+        document.getElementById('modal-content').innerHTML = `
+            <h3 style="color: #4CAF50; font-size: 1.5rem;">지금입니다!</h3>
+            <button class="wand-strike-btn" onclick="submitGame('timing')">STRIKE!</button>
+        `;
+    }
+});
+
+function submitGame(t) {
+    const input = document.getElementById('ans-focus');
+    const val = input ? input.value : null;
+    socket.emit('verifyMiniGame', { type: t, answer: val });
+    document.getElementById('game-overlay').classList.add('hidden');
+}
+
+function buyHint() {
+    if(!me || !me.house) return showMinistryNotice('기숙사 배정을 먼저 받아야 합니다.');
+    const price = gameState.config.hintPrice;
+    if(confirm(`예언의 서를 열기 위해 기숙사 정기 ${price}점이 소모됩니다. 계속하시겠습니까?`)) {
+        socket.emit('buyHint');
+    }
+}
+
+function openReport() {
+    if(!me || !me.house) return showMinistryNotice('기숙사 배정을 먼저 받아야 합니다.');
+    const used = gameState.houses[me.house].reportCount || 0;
+    const max = gameState.maxReportsPerHouse || 2;
+    if(used >= max) return showMinistryNotice(`이 기숙사는 이미 고발 기회를 모두 사용했습니다. (${used}/${max})`, true);
+    const n = prompt(`고발할 마법사의 성함을 적으십시오 (우리 기숙사 한정)\n남은 고발 횟수: ${max - used}회`);
+    if(n) socket.emit('report', n);
+}
+
+function deSteal() {
+    const h = prompt('정기를 강탈할 기숙사명을 입력하십시오\n(그리핀도르, 슬리데린, 레번클로, 후플푸프)');
+    if(h) socket.emit('deSteal', h);
+}
+
+function toggleAdmin() { document.getElementById('admin-panel').classList.toggle('hidden'); }
+
+function adminAction(type, targetId, extra = {}) {
+    const password = document.getElementById('admin-pass').value;
+    if(type === 'setGartic') {
+        const link = prompt('갈틱폰 초대 링크를 입력하십시오.');
+        if(link) socket.emit('adminAction', { password, type: 'setGartic', link });
+        return;
+    }
+    socket.emit('adminAction', { password, type, targetId, ...extra });
+}
+
+function applyBalance() {
+    const config = {
+        hintPrice: parseInt(document.getElementById('cfg-hint-price').value) || 0,
+        gameBasePoints: parseInt(document.getElementById('cfg-game-points').value) || 0,
+        stealCost: parseInt(document.getElementById('cfg-steal-cost').value) || 0,
+        stealAmount: parseInt(document.getElementById('cfg-steal-amount').value) || 0
+    };
+    adminAction('updateConfig', null, { config });
+}
+
+function applyHouseScores() {
+    const scores = {
+        Gryffindor: document.getElementById('score-input-Gryffindor').value,
+        Slytherin: document.getElementById('score-input-Slytherin').value,
+        Ravenclaw: document.getElementById('score-input-Ravenclaw').value,
+        Hufflepuff: document.getElementById('score-input-Hufflepuff').value
+    };
+    adminAction('updateHouseScores', null, { scores });
+}
+
+function applyDeScore() {
+    const deScore = document.getElementById('score-input-de').value;
+    adminAction('updateDeScore', null, { deScore });
+}
+
+function syncBalanceInputs() {
+    if(document.activeElement && document.activeElement.tagName === 'INPUT') return;
+    const el = (id) => document.getElementById(id);
+    if(el('cfg-hint-price')) el('cfg-hint-price').value = gameState.config.hintPrice;
+    if(el('cfg-game-points')) el('cfg-game-points').value = gameState.config.gameBasePoints;
+    if(el('cfg-steal-cost')) el('cfg-steal-cost').value = gameState.config.stealCost;
+    if(el('cfg-steal-amount')) el('cfg-steal-amount').value = gameState.config.stealAmount;
+}
+
+function syncScoreInputs() {
+    if(document.activeElement && document.activeElement.closest && document.activeElement.closest('.score-management-group')) return;
+    for(let h in gameState.houses) {
+        const el = document.getElementById(`score-input-${h}`);
+        if(el) el.value = gameState.houses[h].score;
+    }
+    const deEl = document.getElementById('score-input-de');
+    if(deEl) deEl.value = gameState.deTeamScore;
+}
+
+function updateAdminList() {
+    const list = document.getElementById('admin-player-list');
+    if(!list) return;
+    list.innerHTML = '';
+    for(let id in gameState.players) {
+        const p = gameState.players[id];
+        const card = document.createElement('div');
+        card.className = 'player-admin-card';
+        card.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap: 8px; flex-wrap: wrap;">
+                <strong style="font-size: 0.95rem;">${p.nickname}${p.isEliminated?' <span style="color:#C62828;">(아즈카반)</span>':''}</strong>
+                <div style="display: flex; gap: 6px;">
+                    <select onchange="adminAction('setHouse', '${id}', {house: this.value})">
+                        <option value="Gryffindor" ${p.house==='Gryffindor'?'selected':''}>그리핀도르</option>
+                        <option value="Slytherin" ${p.house==='Slytherin'?'selected':''}>슬리데린</option>
+                        <option value="Ravenclaw" ${p.house==='Ravenclaw'?'selected':''}>레번클로</option>
+                        <option value="Hufflepuff" ${p.house==='Hufflepuff'?'selected':''}>후플푸프</option>
+                    </select>
+                    <select onchange="adminAction('setRole', '${id}', {role: this.value})">
+                        <option value="student" ${p.role==='student'?'selected':''}>학생</option>
+                        <option value="de" ${p.role==='de'?'selected':''}>죽먹자</option>
+                    </select>
+                </div>
+            </div>
+            <div style="margin-top:8px; display:flex; gap:6px;">
+                <input type="text" id="hint-${id}" placeholder="힌트 추가..." style="flex:1;">
+                <button onclick="const h=document.getElementById('hint-${id}').value; if(h){ adminAction('addHint', '${id}', {hint:h}); document.getElementById('hint-${id}').value=''; }">추가</button>
+            </div>
+            ${p.hints.length > 0 ? `<div style="font-size:0.75rem; color:#666; margin-top:6px; display:flex; flex-wrap:wrap; gap:4px;">
+                ${p.hints.map((h, i) => `<span style="background:#f0f0f0; padding:2px 6px; border-radius:3px;">
+                    ${h} <button style="background:none; border:none; color:#C62828; cursor:pointer; padding:0 2px;" onclick="adminAction('removeHint', '${id}', {index:${i}})">×</button>
+                </span>`).join('')}
+            </div>` : ''}
+        `;
+        list.appendChild(card);
+    }
+}
+
+function showResults() {
+    const resultScreen = document.getElementById('result-screen');
+    const resultsDiv = document.getElementById('final-results');
+    
+    let sorted = Object.entries(gameState.houses).sort((a, b) => b[1].score - a[1].score);
+    let html = '<div style="display: flex; flex-direction: column; gap: 1rem;">';
+    
+    sorted.forEach(([house, data], i) => {
+        const kr = getKRHouse(house);
+        const medal = i === 0 ? '🏆' : i === 1 ? '🥈' : i === 2 ? '🥉' : '';
+        html += `
+            <div style="display: flex; align-items: center; gap: 1rem; padding: 0.8rem; background: ${i === 0 ? 'rgba(212,175,55,0.1)' : 'transparent'}; border-radius: 8px;">
+                <span style="font-size: 1.5rem; width: 40px; text-align: center;">${medal || (i+1)}</span>
+                <span style="flex: 1; font-family: Cinzel, serif; font-size: 1.1rem;">${kr}</span>
+                <span style="font-family: Cinzel, serif; font-weight: bold; font-size: 1.3rem;">${data.score.toLocaleString()}점</span>
+            </div>
+        `;
+    });
+
+    // 죽먹자 전용 점수판 결과
+    html += `
+        <div style="margin-top: 1rem; padding: 1rem; background: rgba(156,39,176,0.1); border: 1px solid rgba(156,39,176,0.3); border-radius: 8px;">
+            <div style="font-family: Cinzel, serif; color: #9C27B0; font-size: 0.9rem; margin-bottom: 0.5rem;">죽음을 먹는 자 비밀 결사</div>
+            <div style="font-family: Cinzel, serif; font-size: 1.2rem; font-weight: bold;">${gameState.deTeamScore.toLocaleString()}점 (최종 배율: x${gameState.deMultiplier.toFixed(1)})</div>
+        </div>
+    `;
+    
+    html += '</div>';
+    resultsDiv.innerHTML = html;
+    resultScreen.classList.remove('hidden');
+}
